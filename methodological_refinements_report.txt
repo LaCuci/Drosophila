@@ -1,0 +1,159 @@
+================================================================================
+METHODOLOGICAL REFINEMENTS TO THE DROSOPHILA COMPASS COMPRESSION PIPELINE
+Supplement to: "How Compressible Is the Fly's Heading Circuit?"
+Authors: Riccardo Pesce, Martina Naldoni
+================================================================================
+
+1. OVERVIEW: FROM UNCONSTRAINED CONNECTOME-RNN TO BIOLOGICAL RING ATTRACTOR
+--------------------------------------------------------------------------------
+In our initial two-page proposal, we outlined a pipeline to test whether the
+Drosophila melanogaster central complex (CX) heading circuit can be compressed
+without losing angular-velocity integration accuracy, and whether biological
+redundancy provides measurable robustness to input noise and neuron lesions.
+The original baseline design proposed initializing a standard discrete-time
+recurrent neural network (RNN) from raw electron-microscopy (EM) synapse counts,
+training all individual edge weights freely via backpropagation through time
+(BPTT) with a learned input layer, a learned linear readout layer, and plain
+mean squared error (MSE) loss on continuous random velocity trajectories.
+
+During implementation and preliminary validation on the extracted 
+compass subcircuit (148 traced neurons across EPG, Delta7, PEN_a, PEN_b,
+and PEG; 9,487 directed synaptic edges from hemibrain:v1.2.1), we identified
+six critical biological and experimental confounds in that initial design. Left
+unaddressed, these issues would allow PyTorch's optimizer to "cheat" around
+topological damage—making it impossible to tell whether a compressed network
+succeeds because its wiring is functionally sufficient or simply because
+gradient descent re-engineered its weights and readout layer.
+
+Below, we document each refinement, how it alters the computation, and why it
+was essential for a scientifically valid Full vs. Compressed comparison.
+
+
+2. ARCHITECTURAL AND BIOLOGICAL REFINEMENTS (FIXES 1-5)
+--------------------------------------------------------------------------------
+
+FIX 1: Enforcing Biological Signs (Dale's Law)
+
+- Change: Instead of allowing unsigned, freely fluctuating synaptic weights,
+  every presynaptic neuron $j$ is locked to its experimentally established
+  neurotransmitter sign $s_j \in \{+1, -1\}$: excitatory ($+1$)
+  for EPG, PEN_a, PEN_b, and PEG, and inhibitory ($-1$) for Delta7.
+
+- Why it was needed: Without sign constraints, gradient descent can flip
+  arbitrary excitatory EPG-to-EPG edges negative,
+  completely bypassing the biological EPG -> Delta7 -> EPG inhibitory pathway.
+
+
+  Enforcing Dale's Law also revealed a critical constraint for our upcoming
+  compression phase: unconstrained clustering could merge
+  excitatory and inhibitory neurons into a single super-node, breaking circuit
+  logic. 
+  Clustering must therefore be performed within each cell type.
+
+
+
+FIX 2: Freezing Raw EM Synapse Counts ($C_{ij}$) and Learning Cell-Type Gains ($Z$)
+
+- Change: Rather than learning all 9,487 individual edge weights, the
+  normalized EM synapse-count matrix $C_{ij}$ is completely frozen as a
+  non-trainable buffer. The model learns only a $5 \times 5$ matrix $Z$ of
+  strictly positive cell-type-to-cell-type gains (25 scalars), reconstructing
+  weights as $W_{ij} = s_j \cdot \text{softplus}(Z_{\text{type}(i),\text{type}(j)}) \cdot C_{ij}$.
+
+- Why it was needed: In the original plan, the Full RNN had ~9,700+ trainable weights
+  while a Compressed RNN would have only a few hundred—meaning any performance
+  gap could be an artifact of parameter count or overfitting. 
+  Freezing $C_{ij}$ ensures both Full and Compressed networks share the exact same ~36 trainable
+  parameters, isolating connectome topology as the sole variable and preventing
+  compressed models from re-tuning surviving edges to mask lost wiring.
+
+
+
+FIX 3: Continuous-Time Cell-Type Rate Network with Bounded Firing Rates
+
+- Change: We replaced the discrete `tanh` RNN with an Euler-discretized
+  continuous-time firing-rate ODE (following Duan, Dong, & Fiete, 2025)
+  parameterized by 5 learnable cell-type leak rates ($\alpha_{\text{type}}$)
+  and 5 cell-type biases ($b_{\text{type}}$). Firing rates are constrained to
+  be strictly non-negative and smoothly bounded via a saturating nonlinearity
+  ($r = r_{\max} \tanh(\text{softplus}(x) / r_{\max})$, with $r_{\max} = 5.0$).
+
+- Why it was needed: First, real neurons cannot emit negative firing rates; a
+  `tanh` activation allows excitatory neurons to output negative values and
+  imitate inhibition. Second, during initial 60-epoch testing with unbounded
+  `softplus`, firing rates surged up to ~50 late in the trial once recurrent
+  feedback crossed the attractor threshold. Adding biological rate saturation
+  eliminated runaway explosions, stabilized training, 
+
+///and ensured that future lesions produce interpretable failures (bump collapse, drift, or pinning)???
+
+
+FIX 4: Biological Velocity Entry Point (Left/Right PEN_a Push-Pull)
+
+- Change: We removed the dense learned input matrix $W_{\text{in}}$ and routed
+  signed angular velocity $\omega(t)$ exclusively into Left and Right PB
+  `PEN_a(PEN1)` neurons (parsed from `neuron_df['instance']`) using a fixed
+  push-pull mask ($+g_{\text{in}}\omega(t)$ to Left, $-g_{\text{in}}\omega(t)$
+  to Right) with a single learnable scalar gain $g_{\text{in}}$. Initial
+  heading $\theta_0$ directly initializes a cosine activity bump on EPG wedges.
+
+- Why it was needed: Anatomically, left and right PEN_a populations project
+  back to the ellipsoid body with opposite phase shifts to drive clockwise vs.
+  counterclockwise bump rotation. Restricting velocity input to these real
+  entry points directly tests whether graph compression preserves functional
+  hemispheric asymmetry.
+
+
+FIX 5: Parameter-Free Biological Population Vector Average (PVA) Readout
+
+- Change: We deleted the trainable linear readout layer ($W_{\text{out}}$) and now
+  decode heading directly from EPG firing rates using the anatomical
+  Population Vector Average: each EPG neuron is assigned its fixed ellipsoid
+  body wedge angle $\phi_i \in [0, 2\pi)$ (including the $+22.5^\circ$ right-PB
+  interleaving offset from Hulse et al., 2021), and heading is read
+  out as $\mathbf{v}(t) = \sum_i h_i(t)[\sin\phi_i, \cos\phi_i] / (\sum_i h_i(t) + \epsilon)$.
+
+- Why it was needed: A learned readout matrix can memorize scrambled, non-
+  topographic EPG activity and still output a clean $[\sin\theta, \cos\theta]$
+  curve—hiding the fact that a compressed or lesioned circuit has ceased to
+  function as a ring attractor. With fixed PVA, low error is only possible if
+  the circuit physically maintains a localized bump at the correct ring angle.
+
+
+3. TASK DESIGN, LOSS FUNCTION, AND TRAINING DYNAMICS (FIX 6)
+--------------------------------------------------------------------------------
+- Input Generation Upgrade: The original proposal generated only continuously
+  moving random velocity curves. We upgraded the generator to mix pure
+  zero-velocity hold trials ($\omega(t) = 0$, 25% of trials) and mid-trial
+  zero-velocity pauses alongside moving trajectories. This forces the circuit
+  to act as a true ring attractor (holding heading memory when stationary) and
+  lets us evaluate Hold Drift and Moving Integration Error separately 
+
+///under noise and lesions.???
+
+- Loss Function Upgrade: Because the raw PVA vector $\mathbf{v}(t)$ has a
+  variable norm $\|\mathbf{v}(t)\|$ reflecting bump sharpness, we replaced
+  plain MSE with a two-term PVA integrator loss: 
+  (1) circular heading error $1 - \hat{\mathbf{u}}(t)\cdot\mathbf{u}(t)$ on 
+  the normalized PVA vector (mathematically equivalent to MSE on unit sine/cosine targets)
+  (2) a bump-strength penalty $\lambda \max(0, m - \|\mathbf{v}(t)\|)^2$ to prevent
+  the optimizer from collapsing activity to a flat near-zero bump.
+
+- Training Convergence & Dataset Note: Extending training from 60 to 150 epochs
+  allowed the 36-parameter network to cross the ring-attractor bifurcation
+  phase transition (~epoch 20) and converge smoothly to a validation loss of
+  ~0.13 (down from ~0.42), producing a crisp, bounded EPG activity bump that
+  tracks rapid turns and holds steady during pauses.
+
+
+
+4. SUMMARY OF EXPERIMENTAL IMPACT
+--------------------------------------------------------------------------------
+By replacing an unconstrained ~9,700-parameter RNN with a 36-parameter
+biologically constrained rate network, we eliminated optimization capacity and
+readout memorization as confounds. Both the Full Connectome (N = 148) and
+upcoming Compressed networks will be evaluated on equal parametric footing,
+yielding mechanistically interpretable metrics—hold drift, turning accuracy,
+and bump localization—to rigorously test the robustness-vs-compressibility
+hypothesis.
+================================================================================
